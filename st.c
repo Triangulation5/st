@@ -19,6 +19,7 @@
 
 #include "st.h"
 #include "win.h"
+#include "sixel.h"
 
 #if   defined(__linux)
  #include <pty.h>
@@ -51,6 +52,9 @@ enum term_mode {
 	MODE_ECHO        = 1 << 4,
 	MODE_PRINT       = 1 << 5,
 	MODE_UTF8        = 1 << 6,
+	MODE_SIXEL       = 1 << 7,
+	MODE_SIXEL_CUR_RT = 1 << 8,
+	MODE_SIXEL_SDM   = 1 << 9,
 };
 
 enum cursor_movement {
@@ -82,10 +86,11 @@ enum escape_state {
 	ESC_STR_END    = 16, /* a final string was encountered */
 	ESC_TEST       = 32, /* Enter in test mode */
 	ESC_UTF8       = 64,
+	ESC_DCS        = 128,
 };
 
 typedef struct {
-	Glyph attr; /* current char attributes */
+	Glyph attr;
 	int x;
 	int y;
 	char state;
@@ -127,6 +132,8 @@ typedef struct {
 	int charset;  /* current charset */
 	int icharset; /* selected charset for sequence */
 	int *tabs;
+	ImageList *images;
+	ImageList *images_alt;
 	Rune lastc;   /* last printed char outside of sequence, 0 if control */
 } Term;
 
@@ -165,6 +172,7 @@ static void osc_color_response(int, int, int);
 static int eschandle(uchar);
 static void strdump(void);
 static void strhandle(void);
+static void dcshandle(void);
 static void strparse(void);
 static void strreset(void);
 
@@ -175,6 +183,7 @@ static void tdump(void);
 static void tclearregion(int, int, int, int);
 static void tcursor(int);
 static void tdeletechar(int);
+static void tdeleteimages(void);
 static void tdeleteline(int);
 static void tinsertblank(int);
 static void tinsertblankline(int);
@@ -191,6 +200,7 @@ static void tsetattr(const int *, int);
 static void tsetchar(Rune, const Glyph *, int, int);
 static void tsetdirt(int, int);
 static void tsetscroll(int, int);
+static void tsetsixelattr(Line, int, int);
 static void tswapscreen(void);
 static void tsetmode(int, int, const int *, int);
 static int twrite(const char *, int, int);
@@ -220,6 +230,38 @@ static ssize_t xwrite(int, const char *, size_t);
 
 /* Globals */
 static Term term;
+static sixel_state_t sixel_st;
+
+ImageList *
+termimages(int alt)
+{
+	return alt ? term.images_alt : term.images;
+}
+
+ImageList **
+termimagelist(int alt)
+{
+	return alt ? &term.images_alt : &term.images;
+}
+
+int
+termrowcount(void)
+{
+	return term.row;
+}
+
+int
+termcolcount(void)
+{
+	return term.col;
+}
+
+Line
+termline(int y)
+{
+	return term.line[y];
+}
+
 static Selection sel;
 static CSIEscape csiescseq;
 static STREscape strescseq;
@@ -1020,6 +1062,9 @@ treset(void)
 {
 	uint i;
 
+	if (sixel_st.image.data)
+		sixel_parser_deinit(&sixel_st);
+
 	term.c = (TCursor){{
 		.mode = ATTR_NULL,
 		.fg = defaultfg,
@@ -1039,6 +1084,7 @@ treset(void)
 		tmoveto(0, 0);
 		tcursor(CURSOR_SAVE);
 		tclearregion(0, 0, term.col-1, term.row-1);
+		tdeleteimages();
 		tswapscreen();
 	}
 }
@@ -1055,9 +1101,12 @@ void
 tswapscreen(void)
 {
 	Line *tmp = term.line;
+	ImageList *im = term.images;
 
 	term.line = term.alt;
 	term.alt = tmp;
+	term.images = term.images_alt;
+	term.images_alt = im;
 	term.mode ^= MODE_ALTSCREEN;
 	tfulldirt();
 }
@@ -1067,6 +1116,7 @@ tscrolldown(int orig, int n)
 {
 	int i;
 	Line temp;
+	ImageList *im, *next;
 
 	LIMIT(n, 0, term.bot-orig+1);
 
@@ -1079,6 +1129,15 @@ tscrolldown(int orig, int n)
 		term.line[i-n] = temp;
 	}
 
+	for (im = term.images; im; im = next) {
+		next = im->next;
+		if (im->y >= orig && im->y <= term.bot) {
+			im->y += n;
+			if (im->y > term.bot)
+				delete_image(im);
+		}
+	}
+
 	selscroll(orig, n);
 }
 
@@ -1087,6 +1146,7 @@ tscrollup(int orig, int n)
 {
 	int i;
 	Line temp;
+	ImageList *im, *next;
 
 	LIMIT(n, 0, term.bot-orig+1);
 
@@ -1097,6 +1157,15 @@ tscrollup(int orig, int n)
 		temp = term.line[i];
 		term.line[i] = term.line[i+n];
 		term.line[i+n] = temp;
+	}
+
+	for (im = term.images; im; im = next) {
+		next = im->next;
+		if (im->y >= orig && im->y <= term.bot) {
+			im->y -= n;
+			if (im->y < orig)
+				delete_image(im);
+		}
 	}
 
 	selscroll(orig, -n);
@@ -1120,6 +1189,13 @@ selscroll(int orig, int n)
 			selnormalize();
 		}
 	}
+}
+
+static void
+tsetsixelattr(Line line, int x1, int x2)
+{
+	for (; x1 <= x2; x1++)
+		line[x1].mode |= ATTR_SIXEL;
 }
 
 void
@@ -1299,6 +1375,22 @@ tinsertblankline(int n)
 {
 	if (BETWEEN(term.c.y, term.top, term.bot))
 		tscrolldown(term.c.y, n);
+}
+
+static void
+tdeleteimages(void)
+{
+	ImageList *im, *next;
+	int x, y;
+
+	for (im = term.images; im; im = next) {
+		next = im->next;
+		delete_image(im);
+	}
+	term.images = NULL;
+	for (y = 0; y < term.row; y++)
+		for (x = 0; x < term.col; x++)
+			term.line[y][x].mode &= ~ATTR_SIXEL;
 }
 
 void
@@ -1570,6 +1662,12 @@ tsetmode(int priv, int set, const int *args, int narg)
 			case 2004: /* 2004: bracketed paste mode */
 				xsetmode(set, MODE_BRCKTPASTE);
 				break;
+			case 80: /* DECSDM -- Sixel Display Mode */
+				MODBIT(term.mode, set, MODE_SIXEL_SDM);
+				break;
+			case 8452: /* Sixel scrolling leaves cursor right of graphic */
+				MODBIT(term.mode, set, MODE_SIXEL_CUR_RT);
+				break;
 			/* Not implemented mouse modes. See comments there. */
 			case 1001: /* mouse highlight mode; can hang the
 				      terminal by design when implemented. */
@@ -1727,6 +1825,10 @@ csihandle(void)
 			break;
 		case 2: /* all */
 			tclearregion(0, 0, term.col-1, term.row-1);
+			break;
+		case 6: /* clear sixel graphics */
+			tdeleteimages();
+			tfulldirt();
 			break;
 		default:
 			goto unknown;
@@ -1896,6 +1998,10 @@ strhandle(void)
 {
 	char *p = NULL, *dec;
 	int j, narg, par;
+	ImageList *im, *newimages, *next, *tail = NULL;
+	int i, x1, y1, x2, y2, y, numimages;
+	int cx, cy;
+	Line line;
 	const struct { int idx; char *str; } osc_table[] = {
 		{ defaultfg, "foreground" },
 		{ defaultbg, "background" },
@@ -1996,6 +2102,93 @@ strhandle(void)
 		xsettitle(strescseq.args[0]);
 		return;
 	case 'P': /* DCS -- Device Control String */
+		if (!IS_SET(MODE_SIXEL))
+			return;
+		term.mode &= ~MODE_SIXEL;
+		if (!sixel_st.image.data) {
+			sixel_parser_deinit(&sixel_st);
+			return;
+		}
+		cx = IS_SET(MODE_SIXEL_SDM) ? 0 : term.c.x;
+		cy = IS_SET(MODE_SIXEL_SDM) ? 0 : term.c.y;
+		if ((numimages = sixel_parser_finalize(&sixel_st, &newimages,
+				cx, cy, xcellwidth(), xcellheight())) <= 0) {
+			sixel_parser_deinit(&sixel_st);
+			perror("sixel_parser_finalize() failed");
+			return;
+		}
+		sixel_parser_deinit(&sixel_st);
+		x1 = newimages->x;
+		y1 = newimages->y;
+		x2 = x1 + newimages->cols;
+		y2 = y1 + numimages;
+
+		if (term.images) {
+			char transparent[numimages];
+
+			for (i = 0, im = newimages; im; im = im->next, i++)
+				transparent[i] = im->transparent;
+			for (im = term.images; im; im = next) {
+				next = im->next;
+				if (im->y >= y1 && im->y < y2) {
+					y = im->y;
+					if (y >= 0 && y < term.row && term.dirty[y]) {
+						line = term.line[y];
+						j = MIN(im->x + im->cols, term.col);
+						for (i = im->x; i < j; i++) {
+							if (line[i].mode & ATTR_SIXEL)
+								break;
+						}
+						if (i == j) {
+							delete_image(im);
+							continue;
+						}
+					}
+					if (im->x >= x1 && im->x + im->cols <= x2 &&
+					    !transparent[im->y - y1]) {
+						delete_image(im);
+						continue;
+					}
+				}
+				tail = im;
+			}
+		}
+		if (tail) {
+			tail->next = newimages;
+			newimages->prev = tail;
+		} else {
+			term.images = newimages;
+		}
+
+		x2 = MIN(x2, term.col) - 1;
+		if (IS_SET(MODE_SIXEL_SDM)) {
+			for (i = 0, im = newimages; im; im = next, i++) {
+				next = im->next;
+				if (i >= term.row) {
+					delete_image(im);
+					continue;
+				}
+				im->y = i;
+				tsetsixelattr(term.line[i], x1, x2);
+				term.dirty[im->y] = 1;
+			}
+		} else {
+			for (i = 0, im = newimages; im; im = next, i++) {
+				next = im->next;
+				im->y = term.c.y;
+				tsetsixelattr(term.line[term.c.y], x1, x2);
+				term.dirty[term.c.y] = 1;
+				if (i < numimages - 1) {
+					im->next = NULL;
+					tnewline(0);
+					im->next = next;
+				}
+			}
+			if (IS_SET(MODE_SIXEL_CUR_RT))
+				term.c.x = MIN(term.c.x + newimages->cols,
+					       term.col - 1);
+		}
+		return;
 	case '_': /* APC -- Application Program Command */
 	case '^': /* PM -- Privacy Message */
 		return;
@@ -2025,6 +2218,37 @@ strparse(void)
 			return;
 		*p++ = '\0';
 	}
+}
+
+static void
+dcshandle(void)
+{
+	int bgcolor, transparent;
+	unsigned char r, g, b;
+
+	switch (csiescseq.mode[0]) {
+	case 'q': /* DECSIXEL */
+		transparent = (csiescseq.narg >= 2 && csiescseq.arg[1] == 1);
+		if (IS_TRUECOL(term.c.attr.bg)) {
+			r = (term.c.attr.bg >> 16) & 0xff;
+			g = (term.c.attr.bg >> 8) & 0xff;
+			b = term.c.attr.bg & 0xff;
+		} else {
+			xgetcolor(term.c.attr.bg, &r, &g, &b);
+		}
+		bgcolor = (255 << 24) | (r << 16) | (g << 8) | b;
+		if (sixel_parser_init(&sixel_st, transparent, 255 << 24,
+				bgcolor, 1, xcellwidth(), xcellheight()) != 0) {
+			perror("sixel_parser_init() failed");
+		} else {
+			term.mode |= MODE_SIXEL;
+		}
+		break;
+	default:
+		fprintf(stderr, "erresc: unsupported DCS sequence\n");
+		break;
+	}
+	term.esc &= ~(ESC_START | ESC_DCS);
 }
 
 void
@@ -2192,6 +2416,7 @@ tstrsequence(uchar c)
 	switch (c) {
 	case 0x90:   /* DCS -- Device Control String */
 		c = 'P';
+		term.esc |= ESC_DCS;
 		break;
 	case 0x9f:   /* APC -- Application Program Command */
 		c = '_';
@@ -2323,6 +2548,9 @@ eschandle(uchar ascii)
 		term.esc |= ESC_UTF8;
 		return 0;
 	case 'P': /* DCS -- Device Control String */
+		term.esc |= ESC_DCS;
+		tstrsequence(ascii);
+		return 0;
 	case '_': /* APC -- Application Program Command */
 	case '^': /* PM -- Privacy Message */
 	case ']': /* OSC -- Operating System Command */
@@ -2424,10 +2652,13 @@ tputc(Rune u)
 	if (term.esc & ESC_STR) {
 		if (u == '\a' || u == 030 || u == 032 || u == 033 ||
 		   ISCONTROLC1(u)) {
-			term.esc &= ~(ESC_START|ESC_STR);
+			term.esc &= ~(ESC_START|ESC_STR|ESC_DCS);
 			term.esc |= ESC_STR_END;
 			goto check_control_code;
 		}
+
+		if (term.esc & ESC_DCS)
+			goto check_control_code;
 
 		if (strescseq.len+len >= strescseq.siz) {
 			/*
@@ -2480,6 +2711,17 @@ check_control_code:
 				term.esc = 0;
 				csiparse();
 				csihandle();
+			}
+			return;
+		} else if (term.esc & ESC_DCS) {
+			if (csiescseq.len >= sizeof(csiescseq.buf) - 1)
+				return;
+
+			csiescseq.buf[csiescseq.len++] = u;
+			if (BETWEEN(u, 0x40, 0x7E) ||
+			    csiescseq.len >= sizeof(csiescseq.buf) - 1) {
+				csiparse();
+				dcshandle();
 			}
 			return;
 		} else if (term.esc & ESC_UTF8) {
@@ -2552,6 +2794,26 @@ twrite(const char *buf, int buflen, int show_ctrl)
 	int n;
 
 	for (n = 0; n < buflen; n += charsize) {
+		if (IS_SET(MODE_SIXEL)) {
+			if (sixel_st.state == PS_ESC) {
+				if (buf[n] == '\033' && n + 1 < buflen &&
+				    buf[n + 1] == '\\') {
+					charsize = 2;
+					term.esc = 0;
+					strhandle();
+					continue;
+				}
+				if (buf[n] == '\033' && n + 1 == buflen)
+					break;
+				term.esc = 0;
+				strhandle();
+				charsize = 0;
+				continue;
+			}
+			charsize = sixel_parser_parse(&sixel_st,
+					(const unsigned char *)buf + n, buflen - n);
+			continue;
+		}
 		if (IS_SET(MODE_UTF8)) {
 			/* process a complete utf8 char */
 			charsize = utf8decode(buf + n, &u, buflen - n);
@@ -2579,11 +2841,13 @@ twrite(const char *buf, int buflen, int show_ctrl)
 void
 tresize(int col, int row)
 {
-	int i;
+	int i, top, x2;
 	int minrow = MIN(row, term.row);
 	int mincol = MIN(col, term.col);
 	int *bp;
 	TCursor c;
+	Line line;
+	ImageList *im, *next;
 
 	if (col < 1 || row < 1) {
 		fprintf(stderr,
@@ -2600,6 +2864,7 @@ tresize(int col, int row)
 		free(term.line[i]);
 		free(term.alt[i]);
 	}
+	top = i;
 	/* ensure that both src and dst are not NULL */
 	if (i > 0) {
 		memmove(term.line, term.line + i, row * sizeof(Line));
@@ -2656,6 +2921,22 @@ tresize(int col, int row)
 		tcursor(CURSOR_LOAD);
 	}
 	term.c = c;
+
+	for (i = 0; i < 2; i++) {
+		for (im = term.images; im; im = next) {
+			next = im->next;
+			im->y -= top;
+			if (im->y < 0 || im->y >= term.row) {
+				delete_image(im);
+				continue;
+			}
+			line = term.line[im->y];
+			x2 = MIN(im->x + im->cols, term.col) - 1;
+			if (im->x < term.col && x2 >= im->x)
+				tsetsixelattr(line, im->x, x2);
+		}
+		tswapscreen();
+	}
 }
 
 void

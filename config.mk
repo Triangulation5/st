@@ -12,11 +12,17 @@ X11LIB = /usr/X11R6/lib
 
 PKG_CONFIG = pkg-config
 
+# Sixel image support
+SIXEL_C = sixel.c sixel_hls.c
+SIXEL_CFLAGS = `$(PKG_CONFIG) --cflags imlib2`
+SIXEL_LIBS = `$(PKG_CONFIG) --libs imlib2`
+
 # includes and libs
 INCS = -I$(X11INC) \
        `$(PKG_CONFIG) --cflags fontconfig` \
-       `$(PKG_CONFIG) --cflags freetype2`
-LIBS = -L$(X11LIB) -lm -lrt -lX11 -lutil -lXft \
+       `$(PKG_CONFIG) --cflags freetype2` \
+       $(SIXEL_CFLAGS)
+LIBS = -L$(X11LIB) -lm -lrt -lX11 -lutil -lXft $(SIXEL_LIBS) \
        `$(PKG_CONFIG) --libs fontconfig` \
        `$(PKG_CONFIG) --libs freetype2`
 
