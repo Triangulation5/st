@@ -4,7 +4,7 @@
 
 include config.mk
 
-SRC = st.c x.c $(SIXEL_C)
+SRC = st.c x.c hb.c $(SIXEL_C)
 OBJ = $(SRC:.c=.o)
 
 all: st
@@ -15,8 +15,9 @@ config.h:
 .c.o:
 	$(CC) $(STCFLAGS) -c $<
 
-st.o: config.h st.h win.h sixel.h sixel_hls.h
-x.o: arg.h config.h st.h win.h sixel.h sixel_hls.h
+st.o: config.h st.h win.h
+x.o: arg.h config.h st.h win.h hb.h sixel.h sixel_hls.h
+hb.o: st.h
 
 $(OBJ): config.h config.mk
 
